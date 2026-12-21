@@ -14,7 +14,9 @@ suite names. Tests are never demoted.
 
 This skill implements the conventions defined in the **"Test Suites"**
 enhancement (openshift/enhancements). When guidance here conflicts with older
-material, the enhancement is authoritative.
+material — earlier revisions of this skill, pre-enhancement team docs, or the
+legacy `[Suite:...]`/annotation-based conventions it replaces — the enhancement
+is authoritative.
 
 ## When to Use This Skill
 
@@ -45,6 +47,25 @@ Use this skill when you need to:
    (used for promotion and shard-balancing decisions). See
    [Querying Sippy for Promotion Decisions](#querying-sippy-for-promotion-decisions)
    for which skill provides each.
+
+   **Resolve the release before querying — never guess it.** Lifecycle work is
+   scoped to the *current development release*: the oldest main-line release
+   that has not yet gone GA (for example `5.1` while `5.2`/`5.3` are newer
+   pre-GA streams and `5.0` and below have shipped). Querying Sippy for the
+   wrong release returns an empty result **with no error**, which reads
+   exactly like "this test has no history." Because the current release changes
+   over time, any hard-coded number here would eventually be wrong — resolve it
+   deterministically instead of from memory:
+
+   ```bash
+   release=$(python3 plugins/ci/skills/e2e-test-lifecycle/current_release.py)
+   # e.g. 5.1 — the oldest main-line release not yet GA (reads /api/releases)
+   ```
+
+   Do **not** use `fetch-releases --latest` for lifecycle decisions: `--latest`
+   returns the highest-numbered release, which is usually a brand-new pre-GA
+   stream with too little history to judge stability. See
+   [Determining the Release](#determining-the-release).
 
 3. **Repository list**: the authoritative list of test-producing repositories
    is the set of static OTE extensions registered in origin. Start from that
@@ -278,10 +299,26 @@ are never assigned (see [`[Early]` and `[Late]` Tests](#early-and-late-tests)).
   `>= 95%` pass rate.
 - **`active` → `stable`**: a `>= 98%` pass rate, at least 2 OCP releases
   since first appearance (from CI result history, **not** stored metadata),
-  and no per-variant regressions. "2 OCP releases" means two main-line
-  releases have gone GA after the test first appeared; releases without a
-  GA date, such as a parallel stream, do not count. A test added at any
-  point during 5.0 development becomes eligible during 5.2. Use Component Readiness's
+  and no per-variant regressions. **"2 OCP releases" is counted along the
+  current release's own lineage — its `previous_release` ancestry — not
+  globally by date.** Compute it deterministically rather than by eye:
+
+  ```bash
+  n=$(python3 plugins/ci/skills/e2e-test-lifecycle/current_release.py \
+        --ga-since "$first_appearance")   # first_appearance = YYYY-MM-DD
+  # promote on the age rule only when n >= 2
+  ```
+
+  `--ga-since` counts GA'd ancestors on the current release's lineage whose GA
+  date is after `first_appearance`. **Releases that are not on that lineage do
+  not count — this includes a non-GA'd parallel stream *and* a parallel stream
+  that has already GA'd.** For example, with current release `4.23` whose
+  ancestry is `4.23 → 4.22 → 4.21 → …`, a `5.0` GA does **not** count toward a
+  `4.23`-line test's age, because `5.0` is a sibling fork of `4.22`, not an
+  ancestor of `4.23`. (Across a real major boundary the `previous_release`
+  chain links the lines, so a genuine predecessor still counts.) A test added
+  at any point during a release's development becomes stable-eligible two
+  lineage GAs later. Use Component Readiness's
   per-variant analysis so a test that passes on one platform but fails on
   another is not promoted. "No per-variant regressions" means no *open*
   regression for the test in the current release's main Component
@@ -480,9 +517,71 @@ name. A test is conformance unless:
 `[Serial]` in the name (or as a label) makes it serial, otherwise parallel.
 Re-read both files before applying the rule, in case they have changed.
 
+### Determining the Release
+
+Resolve the current development release deterministically before any Sippy
+query — the oldest main-line release that has not yet gone GA:
+
+```bash
+release=$(python3 plugins/ci/skills/e2e-test-lifecycle/current_release.py)
+```
+
+The helper reads `/api/releases`, keeps only main-line `X.Y` releases, and
+returns the oldest one whose GA date is absent or still in the future. Use
+`--format json` to see the full pre-GA set, the chosen release, its **lineage**
+(the `previous_release` ancestry), and the **most-recent-GA baseline**. Exit
+code is `0` on success, `1` on error.
+
+This is **not** `fetch-releases --latest`: `--latest` returns the
+highest-numbered release (usually a fresh pre-GA stream with little history),
+whereas lifecycle decisions want the release that is actively accruing the
+history they depend on. Pass an explicit `--release` only when the user names
+one.
+
+**The current release is only one of two release facts the seeding/promotion
+rules need. The other is the GA baseline, which must come from the same helper
+so every run agrees — never eyeball it from `teams:get-release-dates`.** The
+"most recent GA" and the "N GAs since first appearance" are measured **along the
+current release's lineage**, not globally by date, so a parallel line that has
+GA'd (for example `5.0` while the current release is `4.23`) does not count:
+
+```bash
+release=$(python3 plugins/ci/skills/e2e-test-lifecycle/current_release.py)
+# most-recent-GA baseline for the recently-added rule (lineage, not global):
+baseline=$(python3 plugins/ci/skills/e2e-test-lifecycle/current_release.py --most-recent-ga)
+# GAs on the lineage since a test first appeared, for the active->stable age rule:
+n=$(python3 plugins/ci/skills/e2e-test-lifecycle/current_release.py --ga-since 2026-07-30)
+```
+
+These two flags make the GA accounting deterministic: without them, two runs on
+the same data can legitimately read "the most recent GA" differently (the
+current line's predecessor vs. the globally latest GA) and seed the same tests
+into different suites.
+
 ### Querying Sippy for Promotion Decisions
 
 Use these skills; each one documents its own script and output fields.
+
+> **An empty Sippy result is not proof that a test has no history.**
+> `ci:fetch-test-report` reads Sippy's pre-computed pass rate over a **7-day
+> window per release** — it counts nothing locally. So an empty `[]` has three
+> possible meanings, not one: the wrong release was queried, the name is
+> renamed or misspelled (exact match finds nothing), or a real test simply did
+> not run in the last 7 days. Never read it as "no history / not promotable."
+> To turn a raw `[]` into a clear verdict, use the `test-history` helper, and
+> confirm existence and first appearance with `bigquery-ci-data:jobs-and-tests`
+> (which sees all of history, not a 7-day window):
+>
+> ```bash
+> python3 plugins/ci/skills/e2e-test-lifecycle/test_history.py \
+>   "<test name>" --format summary   # --release defaults to current_release.py
+> ```
+>
+> It emits one typed verdict with a stable exit code: `found` (0),
+> `nothing-in-window` (2, name known but 0 runs in the window),
+> `likely-renamed` (3, exact miss but similar names exist — it lists them), or
+> `not-found` (4, no exact or similar match — check BigQuery before treating
+> the test as new). `1` is a network/response error.
 
 - **Pass rate and run counts:** `ci:fetch-test-report`. The test name is a
   positional argument:
@@ -491,6 +590,9 @@ Use these skills; each one documents its own script and output fields.
   python3 plugins/ci/skills/fetch-test-report/fetch_test_report.py \
     "<test name>" --release 5.1 --format json
   ```
+
+  Remember the 7-day window above: classify an empty result with `test-history`
+  rather than assuming the test is unknown.
 
 - **Per-variant results** (`active` → `stable` requires no per-variant
   regressions): the same script with `--no-collapse`, which returns one row
@@ -591,8 +693,23 @@ instead of restarting everyone in `candidate`:
 
 - Tests marked `Informing()` today go to `candidate`.
 - Recently-added tests go to `candidate` as well: they have not yet proven
-  themselves. A test is recently added if it first appeared during the
-  current release's development, that is, after the most recent GA.
+  themselves. A test is recently added if its first appearance is **after the
+  most recent GA**, where "the most recent GA" is the **newest GA'd release on
+  the current release's own lineage** (its `previous_release` ancestry) — not
+  the globally latest GA by date. Resolve it deterministically:
+
+  ```bash
+  baseline=$(python3 plugins/ci/skills/e2e-test-lifecycle/current_release.py \
+               --most-recent-ga)   # e.g. "4.22 2026-06-09" for current 4.23
+  # test is recently-added (=> candidate) when first_appearance > that date
+  ```
+
+  A GA'd *sibling* line does not move this baseline: with current release
+  `4.23`, the baseline is `4.22`, even though a parallel `5.0` has already
+  GA'd. So a test that first appeared after `4.22` GA seeds to `candidate`
+  regardless of what the `5.x` line has done. This keeps the baseline
+  consistent with the release `current_release.py` selects, instead of letting
+  a parallel line's GA silently promote it past `candidate`.
 - Tests that meet the `stable` bar historically — a `>= 98%` pass rate, at
   least 2 OCP releases since first appearance, and no per-variant
   regressions — go to `stable`. Today's gating conformance tests are
@@ -796,6 +913,13 @@ Steps:
 
 - Enhancement: openshift/enhancements — "Test Suites"
   (`enhancements/testing/test-suites.md`) — authoritative source for this skill
+- Helper: `current_release.py` (resolves the current development release — oldest
+  main-line release not yet GA — so Sippy queries hit the right release; also
+  emits the lineage-based GA baseline via `--most-recent-ga` and the
+  lineage GA count via `--ga-since <YYYY-MM-DD>`, making the recently-added and
+  active→stable age rules deterministic)
+- Helper: `test_history.py` (classifies a test's Sippy history into a typed
+  verdict with stable exit codes, instead of a raw `[]`)
 - Related Skill: `ci:fetch-test-report` (pass rates; per-variant rows with `--no-collapse`)
 - Related Skill: `teams:get-release-dates` (GA dates, for the release-age rules)
 - Related Skill: `teams:list-regressions` (Component Readiness regressions for a test)
